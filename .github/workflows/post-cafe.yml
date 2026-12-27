@@ -14,6 +14,9 @@ on:
   #   - cron: "56 20 * * 0-5"  # ITEMS_FIRST: 월~토 KST 05:56 (UTC 전날 20:56 → 일~금)
   #   - cron: "54 0 * * 1-6"  # ITEMS_SECOND: 월~토 KST 09:54 (UTC 00:54)
 
+permissions:
+  contents: write  # 당일 조회 데이터(action/data) 커밋
+
 jobs:
   post:
     runs-on: ubuntu-latest
@@ -41,6 +44,20 @@ jobs:
           GARAK_API_ID: ${{ secrets.GARAK_API_ID }}
           GARAK_API_PASSWD: ${{ secrets.GARAK_API_PASSWD }}
         run: python auction_chart.py
+
+      # 다음 영업일에 비교할 당일 데이터를 남긴다. 실패해도 게시는 계속하고 디스코드로 알린다.
+      - name: Commit auction data
+        id: commit
+        continue-on-error: true
+        run: |
+          [ -d data ] || exit 0
+          git add data
+          git diff --cached --quiet && exit 0
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git commit -m "경매 데이터 저장 ($(date '+%Y-%m-%d'), ${ITEM_GROUP:-all})"
+          git pull --rebase
+          git push
 
       - name: Post articles
         id: post
@@ -71,6 +88,7 @@ jobs:
         env:
           WEBHOOK: ${{ secrets.DISCORD_WEBHOOK_URL }}
           JOB_STATUS: ${{ job.status }}
+          COMMIT_OUTCOME: ${{ steps.commit.outcome }}
           EXIT_CODE: ${{ steps.post.outputs.code }}
           RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
           MENTION_USER_ID: "1458303601276485693"  # 항상 멘션할 디스코드 사용자 ID
@@ -81,6 +99,9 @@ jobs:
             *)         title="❌ 네이버 카페 글쓰기 실패" ;;
           esac
           msg="<@$MENTION_USER_ID> $title (그룹: ${ITEM_GROUP:-all}, $(date '+%Y-%m-%d %H:%M') KST)"
+          if [ "$COMMIT_OUTCOME" = "failure" ]; then
+            msg="$msg"$'\n'"⚠️ 당일 경매 데이터 커밋 실패 (다음 영업일 비교에 사용할 수 없습니다)"
+          fi
           if [ -s output/summary.txt ]; then
             msg="$msg"$'\n'"$(cat output/summary.txt)"
           elif [ "$JOB_STATUS" != "success" ]; then
@@ -90,8 +111,11 @@ jobs:
             msg="$msg"$'\n'"로컬에서 token_tools/naver_login.py 로 다시 로그인해 NAVER_REFRESH_TOKEN 시크릿을 갱신하세요."
           fi
           msg="$msg"$'\n'"$RUN_URL"
-          # 디스코드 메시지 길이 제한(2000자)
+          # 디스코드 메시지 길이 제한(2000자): 넘으면 잘라내지 않고 나눠 보낸다
           # allowed_mentions: 본문에 섞인 @everyone 등은 무시하고 지정한 사용자만 알림
-          payload=$(jq -n --arg c "${msg:0:1900}" --arg u "$MENTION_USER_ID" \
-            '{content: $c, allowed_mentions: {parse: [], users: [$u]}}')
-          curl -sS -H "Content-Type: application/json" -d "$payload" "$WEBHOOK"
+          jq -nc --arg c "$msg" --arg u "$MENTION_USER_ID" \
+            '$c | range(0; length; 1900) as $i
+             | {content: .[$i:$i+1900], allowed_mentions: {parse: [], users: [$u]}}' |
+          while IFS= read -r payload; do
+            curl -sS -H "Content-Type: application/json" -d "$payload" "$WEBHOOK"
+          done

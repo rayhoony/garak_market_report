@@ -15,6 +15,7 @@ from naver_auth import TokenError, get_access_token
 from post_cafe_article import CLUB_ID, MENU_ID, post_article
 
 POST_INTERVAL = 90  # 초
+MAX_DIFF_LINES = 10  # 알림에 항목당 나열할 최대 가격대 수
 OUTDIR = Path(__file__).parent / "output"
 SUMMARY = OUTDIR / "summary.txt"  # 워크플로가 디스코드 알림 본문으로 쓰는 항목별 결과
 
@@ -24,6 +25,15 @@ def record(line):
     print(line)
     with SUMMARY.open("a", encoding="utf-8") as f:
         f.write(line + "\n")
+
+
+def record_diffs(label, prev_date, changed):
+    """저장 데이터로 바꾼 경우, 어느 가격대 물량이 달랐는지 차이가 큰 순으로 기록한다."""
+    record(f"🔁 {label}: 이전 영업일({prev_date}) 조회값이 저장 데이터와 달라 저장 데이터 사용")
+    for price, current, saved in sorted(changed, key=lambda d: -abs(d[1] - d[2]))[:MAX_DIFF_LINES]:
+        record(f"  • {price:,}원: 조회 {current:,} / 저장 {saved:,} (차이 {current - saved:+,})")
+    if len(changed) > MAX_DIFF_LINES:
+        record(f"  • 외 {len(changed) - MAX_DIFF_LINES}개 가격대")
 
 
 def main():
@@ -38,7 +48,7 @@ def main():
         sys.exit(2)
 
     items = [tuple(a.split(":", 1)) for a in sys.argv[2:]] or default_items()
-    cache = {}  # (bubin, pummok) -> (오늘 groups, 이전 날짜, 이전 groups)
+    cache = {}  # (bubin, pummok) -> (오늘 groups, 이전 날짜, 이전 groups, diffs)
     failed = False
     targets = [(pummok, weight, bubin, name) for pummok, weight in items for bubin, name in BUBINS]
     for i, (pummok, weight, bubin, name) in enumerate(targets):
@@ -47,9 +57,11 @@ def main():
         label = f"{name} {pummok} {weight}"
         if (bubin, pummok) not in cache:
             groups = group_by_weight(fetch(date, pummok, bubin), pummok)
-            prev_date, prev_groups = fetch_previous(date, pummok, bubin) if groups else (None, {})
-            cache[bubin, pummok] = (groups, prev_date, prev_groups)
-        groups, prev_date, prev_groups = cache[bubin, pummok]
+            previous = fetch_previous(date, pummok, bubin) if groups else (None, {}, {})
+            cache[bubin, pummok] = (groups, *previous)
+        groups, prev_date, prev_groups, diffs = cache[bubin, pummok]
+        if weight in diffs:
+            record_diffs(label, prev_date, diffs[weight])
         image = chart_path(OUTDIR, date, name, pummok, weight)
         if not image.exists():
             if weight not in groups:  # auction_chart.py 가 데이터가 없어 그래프를 만들지 않은 경우

@@ -30,6 +30,8 @@ PAGE_SIZE = 1000
 MAX_LOOKBACK_DAYS = 14  # 이전 데이터를 찾을 때 거슬러 올라갈 최대 일수
 RETRIES = 4  # 연결 타임아웃 등 네트워크 오류 시 재시도 횟수 (해외 러너에서 간헐적으로 발생)
 RETRY_WAIT = 60  # 재시도 간격(초)
+DATADIR = Path(__file__).parent / "data"  # 당일 조회 데이터 저장 위치 (워크플로가 커밋한다)
+DIFF_THRESHOLD = 100  # 가격대별 물량이 이 값 이상 다르면 저장해 둔 데이터를 쓴다
 
 # 조회할 (품목, 무게) 목록. 순서대로 조회해 항목마다 PNG를 저장한다.
 # 월~토 오전 6시에 조회·게시할 항목
@@ -107,15 +109,57 @@ def group_by_weight(rows, pummok):
 
 
 def fetch_previous(date, pummok, bubin):
-    """date 이전 날짜를 하루씩 거슬러 올라가며 데이터가 있는 가장 가까운 날을 찾는다."""
+    """date 이전 날짜를 하루씩 거슬러 올라가며 데이터가 있는 가장 가까운 날을 찾는다.
+
+    (날짜, groups, diffs) 를 돌려준다. groups·diffs 는 apply_snapshot 참고.
+    """
     day = datetime.strptime(date, "%Y%m%d")
     for _ in range(MAX_LOOKBACK_DAYS):
         day -= timedelta(days=1)
         prev = day.strftime("%Y%m%d")
         groups = group_by_weight(fetch(prev, pummok, bubin), pummok)
         if groups:
-            return prev, groups
-    return None, {}
+            return (prev, *apply_snapshot(prev, bubin, pummok, groups))
+    return None, {}, {}
+
+
+def snapshot_path(date, bubin, pummok):
+    return DATADIR / f"{date}_{bubin}_{pummok}.json"
+
+
+def save_snapshot(date, bubin, pummok, groups):
+    """당일 조회 결과(모든 무게)를 JSON으로 저장한다. 과거 날짜의 조회값은 비정상일 수 있어 저장하지 않는다."""
+    if not groups or date != datetime.now().strftime("%Y%m%d"):
+        return
+    DATADIR.mkdir(exist_ok=True)
+    text = json.dumps(groups, ensure_ascii=False, indent=1, sort_keys=True)
+    snapshot_path(date, bubin, pummok).write_text(text + "\n", encoding="utf-8")
+
+
+def load_snapshot(date, bubin, pummok):
+    """저장해 둔 {무게: {가격: 물량}}. 파일이 없으면 빈 dict."""
+    path = snapshot_path(date, bubin, pummok)
+    if not path.exists():
+        return {}
+    data = json.loads(path.read_text(encoding="utf-8"))
+    return {weight: {int(p): q for p, q in price_qty.items()} for weight, price_qty in data.items()}
+
+
+def apply_snapshot(date, bubin, pummok, groups):
+    """이전 영업일 조회 결과(groups)를 그날 저장해 둔 데이터와 무게별로 비교한다.
+
+    한 가격대라도 물량이 DIFF_THRESHOLD 이상 다르면 그 무게는 저장 데이터로 바꾼다.
+    (사용할 groups, {바뀐 무게: [(가격, 조회 물량, 저장 물량), ...]}) 를 돌려준다.
+    """
+    result, diffs = dict(groups), {}
+    for weight, saved in load_snapshot(date, bubin, pummok).items():
+        current = groups.get(weight, {})
+        changed = [(p, current.get(p, 0), saved.get(p, 0)) for p in sorted(set(current) | set(saved))
+                   if abs(current.get(p, 0) - saved.get(p, 0)) >= DIFF_THRESHOLD]
+        if changed:
+            result[weight] = saved
+            diffs[weight] = changed
+    return result, diffs
 
 
 def chart_path(outdir, date, bubin_name, pummok, weight):
@@ -183,7 +227,8 @@ def main():
         for bubin, name in bubins:
             if (bubin, pummok) not in cache:
                 groups = group_by_weight(fetch(date, pummok, bubin), pummok)
-                prev_date, prev_groups = fetch_previous(date, pummok, bubin) if groups else (None, {})
+                save_snapshot(date, bubin, pummok, groups)
+                prev_date, prev_groups, _ = fetch_previous(date, pummok, bubin) if groups else (None, {}, {})
                 cache[bubin, pummok] = (groups, prev_date, prev_groups)
             groups, prev_date, prev_groups = cache[bubin, pummok]
 
